@@ -1,9 +1,17 @@
+import fcntl
 import logging
 import os
+import re
 import subprocess
 import sys
+import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import List, Optional, Union, IO
+from typing import Iterator, List, Optional, Union, IO
+from urllib.parse import urlparse
+
+# How long to wait for the bootstrap stack to finish before tearing it down anyway
+UPDATE_LOCK_TIMEOUT_SECONDS = 600
 
 
 class ServiceUpdater:
@@ -23,7 +31,6 @@ class ServiceUpdater:
         self.server_name = server_name
         self.service_name = service_name
         self.repo_url = repo_url
-        self.repo_dest = None
         self.server_path = None
         self.repo_dest = Path(repo_dest)
         self.server_path = self.repo_dest / server_repo_path
@@ -162,9 +169,19 @@ class ServiceUpdater:
                 project_name=self.bootstrap_compose_project_name,
             )
 
-    def changes_for_self(self, self_service_name: str, compose_file: Path) -> bool:
-        logging.debug("Dry run compose for self")
-        compose_self_args: list[Union[str, Path]] = ["up", "-d", self_service_name]
+    def docker_host_service(self, compose_file: Path) -> Optional[str]:
+        """The compose service we reach Docker through (e.g. a socket proxy), if it is part of this stack."""
+        host = urlparse(os.getenv("DOCKER_HOST", "")).hostname
+        if not host:
+            return None
+        result = self._compose(
+            compose_file, ["config", "--services"], capture_output=True
+        )
+        return host if host in result.stdout.decode("utf-8").split() else None
+
+    def changes_for_self(self, service_names: List[str], compose_file: Path) -> bool:
+        logging.debug("Dry run compose for %(services)s", {"services": service_names})
+        compose_self_args: list[Union[str, Path]] = ["up", "-d", *service_names]
         # Run twice, so we get stremaing output the first time
         self._compose(compose_file, compose_self_args, dry_run=True)
         dry_run = self._compose(
@@ -174,10 +191,32 @@ class ServiceUpdater:
         logging.debug(
             "Dry run output: \n%(dry_run_output)s", {"dry_run_output": output}
         )
-        output = [
-            x for x in output.split("\n") if f"Container {self_service_name}" in x
-        ][0]
-        return not "Running" in output
+        for name in service_names:
+            states = re.findall(rf"Container {re.escape(name)}[ \t]+(\S+)", output)
+            # If we can't find it, assume the worst
+            if not states or any(state != "Running" for state in states):
+                return True
+        return False
+
+    @contextmanager
+    def update_lock(self) -> Iterator[None]:
+        """Lock shared (through the repo volume) between the main and bootstrap stacks."""
+        lock_path = self.repo_dest / ".git" / "appdatur-update.lock"
+        with open(lock_path, "a", encoding="utf-8") as lock_file:
+            deadline = time.monotonic() + UPDATE_LOCK_TIMEOUT_SECONDS
+            while True:
+                try:
+                    fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        logging.warning(
+                            "Timed out waiting for %(path)s", {"path": lock_path}
+                        )
+                        break
+                    time.sleep(1)
+            # Closing the file releases the lock
+            yield
 
     def bootstrap_self_update(self) -> None:
         logging.debug("Starting a new bootstrap to update this stack, then ending.")
@@ -203,9 +242,26 @@ class ServiceUpdater:
         compose_self_args: list[Union[str, Path]] = ["up", "-d", self_service_name]
         self._compose(compose_file, compose_self_args)
 
-    def compose_pull_up(self) -> None:
-        self.bootstrap_compose_down()
+    def _pull_if_possible(self, compose_file: Path, service_name: str) -> None:
+        try:
+            self._compose(compose_file, ["pull", service_name])
+        except subprocess.CalledProcessError:
+            logging.warning("Failed to pull %(service)s", {"service": service_name})
 
+    def compose_pull_up(self) -> None:
+        if self.bootstrap_compose_file:
+            # We are the main stack. The bootstrap stack may still be bringing things up
+            # (it is what started us), so wait for it to finish before tearing it down.
+            with self.update_lock():
+                pass
+            self.bootstrap_compose_down()
+            self._pull_up()
+        else:
+            # We are the bootstrap stack, hold the lock so we don't get torn down midway
+            with self.update_lock():
+                self._pull_up()
+
+    def _pull_up(self) -> None:
         compose_file = self.compose_file
         if compose_file.exists():
             if self.docker_compose_pull:
@@ -216,13 +272,21 @@ class ServiceUpdater:
                 self._compose(compose_file, ["pull"])
 
             if self.service_name:
-                if self.changes_for_self(self.service_name, compose_file):
+                # Recreating ourself, or the proxy we talk to Docker through, would kill
+                # this compose run partway, so either one must be done by the bootstrap stack
+                critical_services = [self.service_name]
+                proxy_service = self.docker_host_service(compose_file)
+                if proxy_service:
+                    critical_services.append(proxy_service)
+                    self._pull_if_possible(compose_file, proxy_service)
+
+                if self.changes_for_self(critical_services, compose_file):
                     logging.debug(
-                        "Going to update %(service_name)s.",
-                        {"service_name": self.service_name},
+                        "Going to update %(services)s.",
+                        {"services": critical_services},
                     )
                     if self.bootstrap_compose_file:  # pylint: disable=no-else-return
-                        self._compose(compose_file, ["pull", self.service_name])
+                        self._pull_if_possible(compose_file, self.service_name)
                         self.bootstrap_self_update()
                         return  # fast - exit
                     else:

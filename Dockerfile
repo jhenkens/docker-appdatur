@@ -1,10 +1,10 @@
-FROM docker as dind
+FROM docker:cli AS docker-cli
 
-FROM python:3.11-alpine
+FROM python:3.14-alpine
 
-ARG DOCKER_COMPOSE_VERSION=v2.18.0
+ARG DOCKER_COMPOSE_VERSION=v5.8.1
 
-COPY --from=docker:dind /usr/local/bin/docker /usr/local/bin/
+COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/
 
 RUN apk add --no-cache --update \
     bash \
@@ -14,26 +14,14 @@ RUN apk add --no-cache --update \
     shadow && \
     useradd -u 911 -U -d /config -s /bin/false abc && usermod -G users abc
 
-RUN apk add --no-cache \
-        curl \
-        gcc \
-        libressl-dev \
-        musl-dev \
-        libffi-dev && \
-    pip3 install --no-cache-dir --upgrade pip && \
+RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir poetry && \
     DOCKER_LIB=/usr/local/lib/docker/cli-plugins && mkdir -p "${DOCKER_LIB}" && \
     APK_ARCH=`apk --print-arch` && \
     DOCKER_COMPOSE_URL="https://github.com/docker/compose/releases/download/${DOCKER_COMPOSE_VERSION}/docker-compose-linux-${APK_ARCH}" && \
     echo "Downloading $DOCKER_COMPOSE_URL" && \
     wget -q -O "${DOCKER_LIB}/docker-compose" "${DOCKER_COMPOSE_URL}" && \
-    chmod +x "${DOCKER_LIB}/docker-compose" && \
-    apk del \
-        curl \
-        gcc \
-        libressl-dev \
-        musl-dev \
-        libffi-dev
+    chmod +x "${DOCKER_LIB}/docker-compose"
 
 
 WORKDIR /usr/src/app

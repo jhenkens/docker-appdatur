@@ -122,12 +122,14 @@ if __name__ == "__main__":
         level=logging.DEBUG, handlers=[logging.StreamHandler(sys.stdout)]
     )
 
-    server = Server()
+    async def main() -> None:
+        server = Server()
+        loop = asyncio.get_running_loop()
+        for signame in ("SIGINT", "SIGTERM"):
+            loop.add_signal_handler(
+                getattr(signal, signame),
+                lambda signame=signame: asyncio.create_task(server.stop(signame)),
+            )
+        await server.run()
 
-    loop = asyncio.get_event_loop()
-    for signame in ("SIGINT", "SIGTERM"):
-        loop.add_signal_handler(
-            getattr(signal, signame),
-            lambda signame=signame: asyncio.create_task(server.stop(signame)),
-        )
-    loop.run_until_complete(server.run())
+    asyncio.run(main())

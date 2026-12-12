@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import tempfile
@@ -7,7 +8,12 @@ from unittest import mock
 
 from docker_appdatur.service_updater import ServiceUpdater
 
-SERVICES = b"socket-proxy-read-write\nappdatur\nsonarr\n"
+CONFIG = json.dumps(
+    {
+        "services": {"socket-proxy-read-write": {}, "appdatur": {}, "sonarr": {}},
+        "networks": {},
+    }
+).encode()
 
 
 class ComposePullUpTest(unittest.TestCase):
@@ -21,17 +27,21 @@ class ComposePullUpTest(unittest.TestCase):
             (repo / "server" / "docker-compose" / name).touch()
         self.repo = repo
 
-    def run_update(self, proxy_state: str, self_state: str = "Running") -> list:
+    def run_update(
+        self, proxy_state: str, self_state: str = "Running", prefix: str = ""
+    ) -> list:
         calls = []
         dry_run = (
-            f" DRY-RUN MODE -  Container socket-proxy-read-write  {proxy_state}\n"
-            f" DRY-RUN MODE -  Container appdatur  {self_state}\n"
+            f" Container {prefix}socket-proxy-read-write  {proxy_state}\n"
+            f" Container {prefix}appdatur  {self_state}\n"
         ).encode()
 
-        def fake_run(_self, cmd, cwd=None, check=True, capture_output=False):
+        def fake_run(_self, cmd, **kwargs):
             args = [str(c) for c in cmd]
+            if "--file" not in args:
+                return subprocess.CompletedProcess(args, 0, b"")
             calls.append(" ".join(args[args.index("--file") + 2 :]) + f" [{args[3]}]")
-            stdout = SERVICES if "config" in args else dry_run
+            stdout = CONFIG if "config" in args else dry_run
             return subprocess.CompletedProcess(args, 0, stdout)
 
         updater = ServiceUpdater(
@@ -70,6 +80,11 @@ class ComposePullUpTest(unittest.TestCase):
 
     def test_self_recreate_hands_off_to_bootstrap(self) -> None:
         self.assert_handed_off(self.run_update("Running", "Recreate"), True)
+
+    def test_leftover_prefixed_names_do_not_hand_off(self) -> None:
+        self.assert_handed_off(
+            self.run_update("Running", prefix="0123456789ab_"), False
+        )
 
 
 if __name__ == "__main__":

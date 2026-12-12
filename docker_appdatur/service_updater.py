@@ -1,4 +1,5 @@
 import fcntl
+import json
 import logging
 import os
 import re
@@ -59,6 +60,7 @@ class ServiceUpdater:
         cwd: Optional[Union[str, Path]] = None,
         check: bool = True,
         capture_output: bool = False,
+        merge_stderr: bool = True,
     ) -> subprocess.CompletedProcess[bytes]:
         _cmd = [str(c) for c in cmd]
         logging.debug(
@@ -68,7 +70,8 @@ class ServiceUpdater:
         stderr: int | IO = sys.stderr
         if capture_output:
             stdout = subprocess.PIPE
-            stderr = subprocess.STDOUT
+            # Keep warnings out of output that we parse
+            stderr = subprocess.STDOUT if merge_stderr else sys.stderr
         result = subprocess.run(
             cmd,
             cwd=cwd,
@@ -143,6 +146,7 @@ class ServiceUpdater:
         project_name: Optional[str] = None,
         dry_run: bool = False,
         capture_output: bool = False,
+        merge_stderr: bool = True,
     ) -> subprocess.CompletedProcess[bytes]:
         if project_name is None:
             project_name = self.compose_project_name
@@ -157,7 +161,10 @@ class ServiceUpdater:
             combined_args += ["--dry-run"]
         combined_args += args
         return self._run(
-            combined_args, cwd=compose_file.parent, capture_output=capture_output
+            combined_args,
+            cwd=compose_file.parent,
+            capture_output=capture_output,
+            merge_stderr=merge_stderr,
         )
 
     def bootstrap_compose_down(self) -> None:
@@ -169,15 +176,21 @@ class ServiceUpdater:
                 project_name=self.bootstrap_compose_project_name,
             )
 
+    def _config(self, compose_file: Path) -> dict:
+        result = self._compose(
+            compose_file,
+            ["config", "--format", "json"],
+            capture_output=True,
+            merge_stderr=False,
+        )
+        return json.loads(result.stdout)
+
     def docker_host_service(self, compose_file: Path) -> Optional[str]:
         """The compose service we reach Docker through (e.g. a socket proxy), if it is part of this stack."""
         host = urlparse(os.getenv("DOCKER_HOST", "")).hostname
         if not host:
             return None
-        result = self._compose(
-            compose_file, ["config", "--services"], capture_output=True
-        )
-        return host if host in result.stdout.decode("utf-8").split() else None
+        return host if host in self._config(compose_file)["services"] else None
 
     def changes_for_self(self, service_names: List[str], compose_file: Path) -> bool:
         logging.debug("Dry run compose for %(services)s", {"services": service_names})
@@ -191,12 +204,90 @@ class ServiceUpdater:
         logging.debug(
             "Dry run output: \n%(dry_run_output)s", {"dry_run_output": output}
         )
-        for name in service_names:
-            states = re.findall(rf"Container {re.escape(name)}[ \t]+(\S+)", output)
+        services = self._config(compose_file)["services"]
+        for service_name in service_names:
+            # Compose reports container names, which may differ from the service name
+            name = services.get(service_name, {}).get("container_name", service_name)
+            # An interrupted recreate leaves containers named <old id>_<name>
+            pattern = rf"Container (?:[0-9a-f]{{12}}_)?{re.escape(name)}[ \t]+(\S+)"
+            states = re.findall(pattern, output)
             # If we can't find it, assume the worst
             if not states or any(state != "Running" for state in states):
                 return True
         return False
+
+    def _docker(self, *args: str) -> str:
+        result = self._run(["docker", *args], capture_output=True, merge_stderr=False)
+        return result.stdout.decode("utf-8")
+
+    def repair_containers(self, compose_file: Path) -> None:
+        """
+        An interrupted `compose up` can leave a container named <old id>_<name>, or attached
+        to only some of its networks. Compose does not notice either on later runs.
+        """
+        config = self._config(compose_file)
+        ids = self._docker(
+            "ps",
+            "--all",
+            "--quiet",
+            "--filter",
+            f"label=com.docker.compose.project={self.compose_project_name}",
+        ).split()
+        if not ids:
+            return
+
+        for container in json.loads(self._docker("inspect", *ids)):
+            service_name = container["Config"]["Labels"].get(
+                "com.docker.compose.service"
+            )
+            service = config["services"].get(service_name)
+            if service is None:
+                continue
+            try:
+                self._repair_name(container, service)
+                self._repair_networks(container, service_name, service, config)
+            except subprocess.CalledProcessError:
+                logging.warning(
+                    "Failed to repair %(service)s", {"service": service_name}
+                )
+
+    def _repair_name(self, container: dict, service: dict) -> None:
+        name = container["Name"].lstrip("/")
+        wanted = service.get("container_name")
+        if wanted and re.fullmatch(rf"[0-9a-f]{{12}}_{re.escape(wanted)}", name):
+            logging.warning(
+                "Renaming %(name)s to %(wanted)s", {"name": name, "wanted": wanted}
+            )
+            self._docker("rename", container["Id"], wanted)
+
+    def _repair_networks(
+        self, container: dict, service_name: str, service: dict, config: dict
+    ) -> None:
+        if service.get("network_mode"):
+            return
+        attached = container["NetworkSettings"]["Networks"]
+        connected = False
+        for key, options in (service.get("networks") or {}).items():
+            network = config["networks"][key]["name"]
+            if network in attached:
+                continue
+            logging.warning(
+                "Connecting %(service)s to %(network)s",
+                {"service": service_name, "network": network},
+            )
+            options = options or {}
+            args = ["network", "connect"]
+            for alias in [service_name, *options.get("aliases", [])]:
+                args += ["--alias", alias]
+            if options.get("ipv4_address"):
+                args += ["--ip", options["ipv4_address"]]
+            self._docker(*args, network, container["Id"])
+            connected = True
+
+        # Restart so it picks up the network, unless that would cut us off
+        critical = [self.service_name, urlparse(os.getenv("DOCKER_HOST", "")).hostname]
+        if connected and service_name not in critical:
+            self._docker("restart", container["Id"])
 
     @contextmanager
     def update_lock(self) -> Iterator[None]:
@@ -299,3 +390,4 @@ class ServiceUpdater:
                 compose_file,
                 ["up", "-d", "--remove-orphans", "--build"],
             )
+            self.repair_containers(compose_file)
